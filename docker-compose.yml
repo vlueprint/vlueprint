@@ -7,8 +7,6 @@ services:
       - "3001:1234"
     build:
       context: ./sparql-endpoint
-      args:
-        DBA_PASSWORD: abcd
   web:
     environment: 
       PORT: 1234

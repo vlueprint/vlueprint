@@ -1,56 +1,81 @@
-#!/bin/sh
+#!/bin/bash
+# イメージのビルド時に実行し、DB の作成・データの投入・公開範囲の制限を行う
+set -euo pipefail
 cd /data
 
-# Move clean-logs file
-mv /virtuoso/clean-logs.sh /data/clean-logs.sh 2>/dev/null
-chmod +x /data/clean-logs.sh
-mkdir -p /data/dumps
+HTTP_PORT=8890
+GRAPH="${DEFAULT_GRAPH:-http://localhost:8890/DAV}"
+# 管理者としてログインするのはこのスクリプトの中だけなので、使い捨てのパスワードを設定する
+DBA_PASSWORD=$(openssl rand -hex 32)
 
-# Create ini file, and convert env to ini entries
-echo "Creating virtuoso.ini file..."
-mv /virtuoso/virtuoso.ini /data/virtuoso.ini 2>/dev/null
-echo "Converting environment variables to ini file..."
-printenv | egrep "^VIRT_" | while read setting
-do
-  section=`echo "$setting" | egrep -o "^VIRT_[^_]+" | sed 's/^.\{5\}//g'`
-  key=`echo "$setting" | egrep -o "_[^_]+=" | sed 's/[_=]//g'`
-  value=`echo "$setting" | egrep -o "=.*$" | sed 's/^=//g'`
-  echo "Registering $section[$key] to be $value"
-  crudini --set /data/virtuoso.ini $section $key $value
+ini() { inifile +inifile /data/virtuoso.ini +section "$1" +key "$2" +value "$3"; }
+
+start_server() {
+  virtuoso-t +configfile /data/virtuoso.ini +wait
+}
+
+stop_server() {
+  local pid
+  pid=$(sed -n 's/^VIRT_PID=//p' /data/virtuoso.lck)
+  isql 1111 dba "$DBA_PASSWORD" exec="shutdown;" >/dev/null 2>&1 || true
+  while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done
+}
+
+# isql は SQL のエラーでも終了コード 0 を返すことがあるため、出力も確認する
+run_sql() {
+  local out
+  out=$(isql 1111 dba "$DBA_PASSWORD" ERRORS=STDOUT < "$1")
+  echo "$out"
+  if grep -q '^\*\*\* Error' <<< "$out"; then
+    echo "SQL failed: $1" >&2
+    exit 1
+  fi
+}
+
+echo "Creating virtuoso.ini..."
+cp /opt/virtuoso-opensource/installer/virtuoso.ini.sample virtuoso.ini
+for section in Database TempDatabase; do
+  name=virtuoso
+  if [ "$section" = TempDatabase ]; then name=virtuoso-temp; fi
+  ini "$section" DatabaseFile "/data/$name.db"
+  ini "$section" TransactionFile "/data/$name.trx"
 done
+ini Database ErrorLogFile /data/virtuoso.log
+ini Database LockFile /data/virtuoso.lck
+ini Database xa_persistent_file /data/virtuoso.pxa
+# 管理画面などの VAD と、ベースイメージの静的ファイルは使わない
+mkdir -p empty
+ini Parameters VADInstallDir /data/empty/
+ini Parameters DirsAllowed /data/toLoad
+ini HTTPServer ServerRoot /data/empty
+ini HTTPServer ServerPort "$HTTP_PORT"
+ini SPARQL ResultSetMaxRows 10000
+ini SPARQL MaxQueryCostEstimationTime 400
+ini SPARQL MaxQueryExecutionTime 60
 
-# Set dba password
-touch /sql-query.sql
-echo "Updating dba password and sparql update..."
-if [ "$DBA_PASSWORD" ]; then echo "user_set_password('dba', '$DBA_PASSWORD');" >> /sql-query.sql ; fi
-if [ "$SPARQL_UPDATE" = "true" ]; then echo "GRANT SPARQL_UPDATE to \"SPARQL\";" >> /sql-query.sql ; fi
-virtuoso-t +wait && isql-v -U dba -P dba < /virtuoso/dump_nquads_procedure.sql && isql-v -U dba -P dba < /sql-query.sql
-kill $(ps ax | egrep '[v]irtuoso-t' | awk '{print $1}')
+echo "Creating database..."
+virtuoso-t +configfile /data/virtuoso.ini -f +checkpoint-only
+virtuoso-t +configfile /data/virtuoso.ini -f +checkpoint-only \
+  +pwdold dba +pwddba "$DBA_PASSWORD" +pwddav "$DBA_PASSWORD"
 
-# Load data from /data/toLoad
-if [ -d "toLoad" ] ;
-then
-    echo "Start data loading from toLoad folder..."
-    pwd="dba"
-    graph="http://localhost:8890/DAV"
-    if [ "$DBA_PASSWORD" ]; then pwd="$DBA_PASSWORD" ; fi
-    if [ "$DEFAULT_GRAPH" ]; then graph="$DEFAULT_GRAPH" ; fi
-    echo "ld_dir('toLoad', '*', '$graph');" >> /load_data.sql
-    echo "rdf_loader_run();" >> /load_data.sql
-    echo "exec('checkpoint');" >> /load_data.sql
-    echo "WAIT_FOR_CHILDREN; " >> /load_data.sql
-    echo "$(cat /load_data.sql)"
-    virtuoso-t +wait && isql-v -U dba -P "$pwd" < /load_data.sql
-    kill $(ps ax | egrep '[v]irtuoso-t' | awk '{print $1}')
-    echo `date +%Y-%m-%dT%H:%M:%S%:z` > .data_loaded
-fi
+echo "Loading data..."
+start_server
+cat > /tmp/load.sql <<SQL
+ld_dir('/data/toLoad', '*', '$GRAPH');
+rdf_loader_run();
+checkpoint;
+SQL
+run_sql /tmp/load.sql
+run_sql /scripts/setup.sql
 
-# Setting
-if [ ! -f ".enable_cors" ];
-then
-  pwd="dba"
-  if [ "$DBA_PASSWORD" ]; then pwd="$DBA_PASSWORD" ; fi
-  virtuoso-t +wait && isql-v -U dba -P "$pwd" < /scripts/setup.sql
-  kill "$(ps aux | grep '[v]irtuoso-t' | awk '{print $1}')"
-  echo "`date +%Y-%m-%dT%H:%M:%S%:z`" >  .enable_cors
-fi
+stop_server
+
+# 実行時はデータの読み込みが不要なので、SQL からのファイル参照を許可しない
+ini Parameters DirsAllowed /data/empty
+rm -rf /tmp/load.sql /data/toLoad
+
+# 起動時に作り直される設定もあるため、再起動した状態で確認する
+echo "Verifying..."
+start_server
+bash /scripts/verify.sh "http://localhost:$HTTP_PORT"
+stop_server

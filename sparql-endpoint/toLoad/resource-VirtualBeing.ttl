@@ -6094,7 +6094,7 @@
     vlueprint:userlocalID "35BEBCEC655D62CC_63efa2";
     .
 
-<福岡バーチャルぶらり旅よか����プロジェクトR> a vlueprint:VirtualBeing;
+<福岡バーチャルぶらり旅よかとプロジェクトR> a vlueprint:VirtualBeing;
     rdfs:comment "[TODO]名前が取得できなかったので，URIは仮のものです";
     vlueprint:youtubeChannelName "福岡バーチャルぶらり旅よかとプロジェクトR";
     vlueprint:youtubeChannelId "UC66DRsVkzrPAp6hZV7-HBGw";

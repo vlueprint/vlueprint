@@ -5,9 +5,14 @@ on:
     branches:
       - master
 
+permissions:
+  contents: read
+
 env:
-  GCP_PROJECT: ${{ secrets.GCP_PROJECT }}
-  GCP_REGION: ${{ secrets.GCP_REGION }}
+  GCP_PROJECT: vlueprint
+  GCP_REGION: asia-northeast1
+  # プロジェクトの権限を持たない、Cloud Run の実行専用サービスアカウント
+  RUN_SERVICE_ACCOUNT: cloud-run-runtime@vlueprint.iam.gserviceaccount.com
 
 jobs:
   delivery:
@@ -15,34 +20,39 @@ jobs:
     runs-on: ubuntu-latest
 
     strategy:
+      # 片方のビルドが失敗しても、もう片方のデプロイは続ける
+      fail-fast: false
       matrix:
         SERVICE_NAME: [web, sparql-endpoint]
 
-    env:
-      IMAGE: asia.gcr.io/${{ secrets.GCP_PROJECT }}/${{ matrix.SERVICE_NAME }}:${{ github.sha }}
-
     steps:
       - name: Checkout the repository
-        uses: actions/checkout@v2
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
       - name: GCP Authenticate
-        uses: GoogleCloudPlatform/github-actions/setup-gcloud@master
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:
-          version: '283.0.0'
-          service_account_email: ${{ secrets.GCP_SA_EMAIL }}
-          service_account_key: ${{ secrets.GCP_SA_KEY }}
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Setup gcloud
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
 
       - name: Configure docker to use the gcloud cli
-        run: gcloud auth configure-docker --quiet
+        run: gcloud auth configure-docker $GCP_REGION-docker.pkg.dev --quiet
 
-      - if: matrix.SERVICE_NAME == 'web'
-        run: echo "BUILD_ARGS=--build-arg SPARQL_ENDPOINT_URL=${{ secrets.SPARQL_ENDPOINT_URL }} --build-arg TWITTER_TOKEN=${{ secrets.TWITTER_TOKEN }}" >> $GITHUB_ENV
+      - name: Set the docker image name
+        run: echo "IMAGE=$GCP_REGION-docker.pkg.dev/$GCP_PROJECT/vlueprint/${{ matrix.SERVICE_NAME }}:${{ github.sha }}" >> $GITHUB_ENV
 
-      - if: matrix.SERVICE_NAME == 'sparql-endpoint'
-        run: echo "BUILD_ARGS=--build-arg DBA_PASSWORD=${{ secrets.DBA_PASSWORD }}" >> $GITHUB_ENV
+      - name: Build web
+        if: matrix.SERVICE_NAME == 'web'
+        env:
+          SPARQL_ENDPOINT_URL: ${{ secrets.SPARQL_ENDPOINT_URL }}
+          TWITTER_TOKEN: ${{ secrets.TWITTER_TOKEN }}
+        run: docker build web -t $IMAGE --build-arg SPARQL_ENDPOINT_URL --build-arg TWITTER_TOKEN
 
-      - name: Build a docker image
-        run: docker build ${{ matrix.SERVICE_NAME }} -t $IMAGE $BUILD_ARGS
+      - name: Build sparql-endpoint
+        if: matrix.SERVICE_NAME == 'sparql-endpoint'
+        run: docker build sparql-endpoint -t $IMAGE
 
       - name: Push the docker image
         run: docker push $IMAGE
@@ -54,7 +64,7 @@ jobs:
               --project $GCP_PROJECT \
               --region $GCP_REGION \
               --platform managed \
+              --service-account $RUN_SERVICE_ACCOUNT \
               --memory 512Mi \
               --allow-unauthenticated \
-              --quiet \
-              $DEPLOY_ARGS
+              --quiet
